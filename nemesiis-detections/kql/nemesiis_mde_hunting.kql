@@ -1,0 +1,139 @@
+// NemesIIS (CVE-2026-142748) - Microsoft Defender XDR Advanced Hunting queries
+// Indicators from the Huntress write-up (public IOCs only).
+// EXPERIMENTAL: not validated against a successful PoC run.
+// For custom detection rules, keep Timestamp, DeviceId and ReportId in the output.
+// Not covered here: the Security 4663 carrier-read signal (MDE does not log file reads).
+
+// =====================================================================
+// 1. w3wp.exe spawning anything other than the ASP.NET compiler
+//    Not specific to NemesIIS. Baseline before alerting.
+// =====================================================================
+DeviceProcessEvents
+| where Timestamp > ago(1h)
+| where InitiatingProcessFileName =~ "w3wp.exe"
+| where FileName !in~ ("vbc.exe","csc.exe","cvtres.exe","conhost.exe")
+| extend Severity = case(
+    FileName in~ ("cmd.exe","powershell.exe","pwsh.exe","cscript.exe","wscript.exe","mshta.exe","certutil.exe","bitsadmin.exe","curl.exe","wget.exe"), "High",
+    FileName in~ ("whoami.exe","hostname.exe","ipconfig.exe","tasklist.exe","netstat.exe","net.exe","net1.exe","route.exe","systeminfo.exe","nltest.exe","findstr.exe"), "High",
+    "Medium")
+| project Timestamp, DeviceName, AccountName, Severity, FileName, ProcessCommandLine,
+          InitiatingProcessCommandLine, DeviceId, ReportId
+
+// =====================================================================
+// 2. Processes started by a child of w3wp.exe (w3wp -> cmd -> whoami)
+// =====================================================================
+DeviceProcessEvents
+| where Timestamp > ago(1h)
+| where InitiatingProcessParentFileName =~ "w3wp.exe"
+| where InitiatingProcessFileName !in~ ("vbc.exe","csc.exe","cvtres.exe","conhost.exe")
+| project Timestamp, DeviceName, AccountName,
+          Parent = InitiatingProcessFileName, ParentCmd = InitiatingProcessCommandLine,
+          Child = FileName, ChildCmd = ProcessCommandLine, DeviceId, ReportId
+
+// =====================================================================
+// 3. NemesIIS loader output and markers
+// =====================================================================
+DeviceProcessEvents
+| where Timestamp > ago(1h)
+| where InitiatingProcessFileName =~ "w3wp.exe"
+| where ProcessCommandLine matches regex @"(?i)>\s*""?C:\\Windows\\Temp\\o_[a-z0-9]{6}\.txt"
+     or ProcessCommandLine matches regex @"(?i)NEMESIIS|__NEM_"
+     or ProcessCommandLine matches regex @"(?i)set /a\s+\d{4,8}\s*[-+]\s*\d{1,4}"
+     or ProcessCommandLine matches regex @"(?i)whoami\s*>\s*C:\\Windows\\Temp\\KB\d+\.tmp"
+| project Timestamp, DeviceName, AccountName, FileName, ProcessCommandLine,
+          InitiatingProcessCommandLine, DeviceId, ReportId
+
+// =====================================================================
+// 4. ASP.NET compile followed by a suspicious child of the same w3wp.exe
+//    Huntress has not validated the compile correlation, so treat as medium to high.
+// =====================================================================
+let win = 2m;
+let compiles = DeviceProcessEvents
+    | where Timestamp > ago(1h)
+    | where InitiatingProcessFileName =~ "w3wp.exe" and FileName =~ "vbc.exe"
+    | project DeviceId, DeviceName, CompileTime = Timestamp,
+              W3wpPid = InitiatingProcessId, W3wpStart = InitiatingProcessCreationTime;
+let kids = DeviceProcessEvents
+    | where Timestamp > ago(1h)
+    | where InitiatingProcessFileName =~ "w3wp.exe"
+    | where FileName in~ ("cmd.exe","powershell.exe","pwsh.exe","whoami.exe","hostname.exe",
+                          "ipconfig.exe","tasklist.exe","netstat.exe","net.exe","net1.exe","route.exe","certutil.exe")
+    | project DeviceId, ChildTime = Timestamp, FileName, ProcessCommandLine, AccountName, ReportId,
+              W3wpPid = InitiatingProcessId, W3wpStart = InitiatingProcessCreationTime;
+compiles
+| join kind=inner kids on DeviceId, W3wpPid, W3wpStart
+| where ChildTime between (CompileTime .. (CompileTime + win))
+| summarize Compiles = dcount(CompileTime), Children = make_set(FileName),
+            Cmds = make_set(ProcessCommandLine, 10), Timestamp = max(ChildTime), ReportId = any(ReportId)
+          by DeviceId, DeviceName, AccountName
+
+// =====================================================================
+// 5. File artifacts: loader output file, and ASP.NET compile artifacts (hunting only)
+// =====================================================================
+DeviceFileEvents
+| where Timestamp > ago(1h)
+| where ActionType == "FileCreated"
+| where (FolderPath matches regex @"(?i)\\Windows\\Temp\\$" and FileName matches regex @"(?i)^o_[a-z0-9]{6}\.txt$"
+         and InitiatingProcessFileName =~ "cmd.exe" and InitiatingProcessParentFileName =~ "w3wp.exe")
+     or (FolderPath has @"\Temporary ASP.NET Files\" and (FileName endswith ".vb" or FileName matches regex @"(?i)^App_Web_.*\.dll$")
+         and InitiatingProcessFileName in~ ("vbc.exe","w3wp.exe"))
+| extend Confidence = iff(FileName startswith "o_", "High", "Low (compile artefact)")
+| project Timestamp, DeviceName, Confidence, FolderPath, FileName,
+          InitiatingProcessFileName, InitiatingProcessCommandLine, DeviceId, ReportId
+
+// =====================================================================
+// 6. Post-exploitation tooling (GodPotato, relay/miner binaries, secret hunting)
+// =====================================================================
+DeviceProcessEvents
+| where Timestamp > ago(1h)
+| where (ProcessCommandLine matches regex @"(?i)certutil.*(urlcache|-f).*(GodPotato|gp\.exe)")
+     or (FolderPath matches regex @"(?i)\\Windows\\Temp\\(gp|svchost|nm-helper)\.exe$")
+     or (FileName =~ "svchost.exe" and ProcessCommandLine has "--bypass")
+     or (FileName =~ "svchost.exe" and not(FolderPath startswith @"C:\Windows\System32\" or FolderPath startswith @"C:\Windows\SysWOW64\"))
+     or (ProcessCommandLine matches regex @"(?i)findstr.*(machineKey|DecryptionKey|AWS_SECRET_ACCESS_KEY|DATABASE_URL)")
+     or (ProcessCommandLine matches regex @"(?i)moneroocean|install\.ps1|ConPtyShell")
+| project Timestamp, DeviceName, AccountName, FileName, FolderPath, ProcessCommandLine,
+          InitiatingProcessFileName, DeviceId, ReportId
+
+// =====================================================================
+// 7. Network IOCs, plus metadata-service access from the IIS process tree
+//    The IP list is a floor: Huntress omitted its full, changing list.
+// =====================================================================
+DeviceNetworkEvents
+| where Timestamp > ago(1d)
+| where RemoteIP in ("129.226.91.205","38.102.85.181","45.39.198.18")
+     or RemoteUrl has_any ("c05.45-39-198-18.sslip.io","kaquanhao.oss-cn-hongkong.aliyuncs.com","moneroocean")
+     or (RemoteIP == "169.254.169.254"
+         and (InitiatingProcessParentFileName =~ "w3wp.exe" or InitiatingProcessFileName =~ "w3wp.exe"))
+| project Timestamp, DeviceName, RemoteIP, RemotePort, RemoteUrl,
+          InitiatingProcessFileName, InitiatingProcessCommandLine, DeviceId, ReportId
+
+// =====================================================================
+// 8. Inventory and exposure: IIS hosts joined to Defender vulnerability data
+//    TVM may lag a new CVE, so "no finding" does not prove a host is patched.
+//    A pending restart after the update still leaves a host exploitable.
+// =====================================================================
+let iis = DeviceProcessEvents
+    | where Timestamp > ago(30d) and FileName =~ "w3wp.exe"
+    | distinct DeviceId, DeviceName;
+iis
+| join kind=leftouter (
+    DeviceTvmSoftwareVulnerabilities
+    | where CveId in ("CVE-2026-142748","CVE-2026-145705")
+    | project DeviceId, CveId, SoftwareName, SoftwareVersion
+  ) on DeviceId
+| summarize CVEs = make_set_if(CveId, isnotempty(CveId)), Software = make_set_if(SoftwareVersion, isnotempty(CveId)) by DeviceName
+| extend Status = iff(array_length(CVEs) > 0, "Flagged vulnerable by TVM", "No TVM finding (patched, or TVM not updated yet)")
+| order by Status asc, DeviceName asc
+
+// =====================================================================
+// 9. Optional: IIS request-layer indicators from W3CIISLog (Sentinel / Log Analytics, if you forward IIS logs)
+// =====================================================================
+W3CIISLog
+| where TimeGenerated > ago(1h)
+| extend raw = strcat(csUriStem, " ", csUriQuery)
+| where raw matches regex @"/:[\x{201C}\x{201D}""],1\)"
+     or raw matches regex @"(/\.\.\.){7,8}/Windows/WinSxS/[^/ ]*aspnet_webadmin_b03f5f7f11d50a3a"
+     or raw matches regex @"Shared[+\s]Sub[+\s]New.*HttpContext\.Current\.Response"
+     or raw matches regex @"Sub[+\s]R\(__ctrl\)[+\s]#Const[+\s]P=1"
+| summarize Hits = count(), Statuses = make_set(scStatus) by Computer, cIP

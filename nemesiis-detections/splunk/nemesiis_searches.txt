@@ -1,0 +1,161 @@
+NemesIIS (CVE-2026-142748) - generic Splunk search pack
+Indicators from the Huntress write-up (public IOCs only). EXPERIMENTAL: these searches have not been run
+against live data, and Huntress notes its own compile correlation is not validated against a successful PoC run.
+
+=====================================================================
+MACROS: define once per deployment (Settings > Advanced search > Search macros, or macros.conf)
+Change the definitions to match your environment; the searches below only use the macro names.
+=====================================================================
+[nemesiis_sysmon]
+definition = index=sysmon sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational"
+
+[nemesiis_winsec]
+definition = index=wineventlog sourcetype="XmlWinEventLog:Security"
+
+[nemesiis_iis]
+definition = index=iis sourcetype="ms:iis:auto"
+
+[nemesiis_network]
+definition = (index=firewall OR index=proxy OR index=dns)
+
+[nemesiis_webrequest]
+definition = (index=ids OR index=web OR index=firewall)
+
+Notes
+- If your Sysmon data is identified by source rather than sourcetype, put that in the macro, e.g.
+  definition = index=sysmon source="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational"
+- Suggested schedule for alert searches: cron */15, earliest=-20m, latest=now.
+- Regexes use \x5c for a backslash so Splunk string escaping can't break them.
+- Field names marked (verify) depend on your add-on or extraction. Check against one sample event.
+- Searches 6 and 7 need Security 4688 and 4663 to be collected (audit policy, and a ReadData SACL on the carrier file).
+
+=====================================================================
+1. w3wp.exe spawning anything other than the ASP.NET compiler   [Sysmon]
+   Not specific to NemesIIS: also catches webshells and other IIS RCEs. Baseline over 7 days first.
+=====================================================================
+`nemesiis_sysmon` EventCode=1 ParentImage="*\\w3wp.exe" earliest=-20m
+  NOT Image IN ("*\\vbc.exe","*\\csc.exe","*\\cvtres.exe","*\\conhost.exe")
+| eval severity=case(
+    match(Image,"(?i)\x5c(cmd|powershell|pwsh|cscript|wscript|mshta|certutil|bitsadmin|curl|wget)\.exe$"),"high",
+    match(Image,"(?i)\x5c(whoami|hostname|ipconfig|tasklist|netstat|net|net1|route|systeminfo|nltest|findstr)\.exe$"),"high",
+    true(),"medium")
+| stats count values(CommandLine) as cmds values(Image) as children by host ParentCommandLine severity
+
+=====================================================================
+2. Processes started by a child of w3wp.exe (e.g. w3wp -> cmd -> whoami)   [Sysmon]
+   Needs ProcessGuid and ParentProcessGuid extracted (verify). Covers two levels.
+=====================================================================
+`nemesiis_sysmon` EventCode=1 earliest=-20m
+  [ search `nemesiis_sysmon` EventCode=1 earliest=-20m ParentImage="*\\w3wp.exe"
+      NOT Image IN ("*\\vbc.exe","*\\csc.exe","*\\cvtres.exe","*\\conhost.exe")
+    | rename ProcessGuid as ParentProcessGuid
+    | fields host ParentProcessGuid ]
+| table _time host User ParentImage ParentCommandLine Image CommandLine
+
+=====================================================================
+3. Loader output and markers from w3wp.exe   [Sysmon]
+=====================================================================
+`nemesiis_sysmon` EventCode=1 ParentImage="*\\w3wp.exe" earliest=-20m
+| where match(CommandLine,"(?i)>\s*\"?C:\x5cWindows\x5cTemp\x5co_[a-z0-9]{6}\.txt")
+   OR match(CommandLine,"(?i)NEMESIIS|__NEM_")
+   OR match(CommandLine,"(?i)set /a\s+\d{4,8}\s*[-+]\s*\d{1,4}")
+   OR match(CommandLine,"(?i)whoami\s*>\s*C:\x5cWindows\x5cTemp\x5cKB\d+\.tmp")
+| table _time host User ParentImage Image CommandLine
+
+=====================================================================
+4. Post-exploitation tooling   [Sysmon]
+=====================================================================
+`nemesiis_sysmon` EventCode=1 earliest=-20m
+| where match(CommandLine,"(?i)certutil.*(urlcache|-f).*(GodPotato|gp\.exe)")
+   OR match(Image,"(?i)\x5cWindows\x5cTemp\x5c(gp|svchost|nm-helper)\.exe$")
+   OR match(CommandLine,"(?i)svchost\.exe.*--bypass")
+   OR match(CommandLine,"(?i)findstr.*(machineKey|DecryptionKey|AWS_SECRET_ACCESS_KEY|DATABASE_URL)")
+   OR match(CommandLine,"(?i)moneroocean|install\.ps1|ConPtyShell")
+| table _time host User ParentImage Image CommandLine
+
+=====================================================================
+5. Network IOCs   [firewall / proxy / DNS]
+   The IP list is a floor: Huntress omitted its large, changing IP list.
+=====================================================================
+`nemesiis_network` earliest=-20m
+  ("129.226.91.205" OR "38.102.85.181" OR "45.39.198.18"
+   OR "c05.45-39-198-18.sslip.io" OR "kaquanhao.oss-cn-hongkong.aliyuncs.com")
+| stats count min(_time) as first max(_time) as last values(index) as idx by host
+| convert ctime(first) ctime(last)
+
+=====================================================================
+6. Security 4688 equivalents of searches 1 and 2   [needs Audit Process Creation]
+   Fields (verify): ParentProcessName, NewProcessName, NewProcessId, ProcessId, CommandLine.
+=====================================================================
+(a) Direct children of w3wp.exe
+`nemesiis_winsec` EventCode=4688 ParentProcessName="*\\w3wp.exe" earliest=-20m
+  NOT NewProcessName IN ("*\\vbc.exe","*\\csc.exe","*\\cvtres.exe","*\\conhost.exe")
+| table _time host SubjectUserName NewProcessName CommandLine ParentProcessName
+
+(b) Children of those children (matches on creator PID, which Windows can reuse, so expect rare false matches)
+`nemesiis_winsec` EventCode=4688 earliest=-20m
+  [ search `nemesiis_winsec` EventCode=4688 earliest=-20m ParentProcessName="*\\w3wp.exe"
+      NOT NewProcessName IN ("*\\vbc.exe","*\\csc.exe","*\\cvtres.exe","*\\conhost.exe")
+    | eval ProcessId=NewProcessId
+    | fields host ProcessId ]
+| table _time host SubjectUserName ParentProcessName NewProcessName CommandLine
+
+=====================================================================
+7. Carrier-file read, and carrier read followed by compile   [needs 4663 + 4688, Audit File System, SACL]
+   Fields (verify): ProcessName, ObjectName, AccessList, SubjectLogonId.
+   7a: Huntress rates a carrier read as high fidelity. Rule out an admin deliberately publishing the
+       legacy ASP.NET Web Administration Tool.
+   7b: carrier read then vbc.exe within 10 seconds: Huntress rates this critical.
+=====================================================================
+(a)
+`nemesiis_winsec` EventCode=4663 earliest=-20m
+  ProcessName="*\\inetsrv\\w3wp.exe" ObjectName="*\\WinSxS\\*aspnet_webadmin*\\default.aspx"
+| where match(coalesce(AccessList,Accesses,""),"4416|ReadData")
+| stats count min(_time) as first max(_time) as last by host ObjectName SubjectLogonId
+
+(b)
+`nemesiis_winsec` earliest=-20m
+  ((EventCode=4663 ProcessName="*\\inetsrv\\w3wp.exe" ObjectName="*\\WinSxS\\*aspnet_webadmin*\\default.aspx")
+   OR (EventCode=4688 ParentProcessName="*\\w3wp.exe" NewProcessName="*\\vbc.exe"))
+| eval stage=if(EventCode=4663,"read","compile")
+| eval t_read=if(stage="read",_time,null())
+| sort 0 host SubjectLogonId _time
+| streamstats current=f last(t_read) as prev_read by host SubjectLogonId
+| where stage="compile" AND isnotnull(prev_read) AND (_time-prev_read)<=10
+| stats count as compiles min(_time) as first max(_time) as last by host SubjectLogonId
+| convert ctime(first) ctime(last)
+
+=====================================================================
+8. IIS request-layer indicators   [IIS W3C logs, if collected]
+   IIS must log in UTF-8 for the U+201D character to survive; otherwise it may appear as "?".
+   Status codes and timings are unreliable for this activity, so they are not used as filters.
+=====================================================================
+`nemesiis_iis` earliest=-20m
+| eval uri=coalesce(cs_uri_stem,uri_path)
+| eval f_prefix   = if(match(_raw,"/:[\x{201C}\x{201D}\"],1\)"),1,0)
+| eval f_carrier  = if(match(_raw,"(/\.\.\.){7,8}/Windows/WinSxS/[^/ ]*aspnet_webadmin_b03f5f7f11d50a3a"),1,0)
+| eval f_src      = if(match(_raw,"Shared[+\s]Sub[+\s]New.*HttpContext\.Current\.Response") OR match(_raw,"Sub[+\s]R\(__ctrl\)[+\s]#Const[+\s]P=1"),1,0)
+| eval f_pad      = if(match(_raw,"/\(X\(A\)\)/") AND len(uri)>=250,1,0)
+| eval f_readback = if(match(uri,"/o_[a-z0-9]{6}\.txt$"),1,0)
+| eval score = f_prefix*3 + f_carrier*3 + f_src*3 + f_pad*1 + f_readback*1
+| where score>=3
+| stats count min(_time) as first max(_time) as last values(sc_status) as status by host c_ip
+| convert ctime(first) ctime(last)
+
+=====================================================================
+9. Exploit request seen by an IDS / WAF / firewall   [any source that logs the request URI]
+   Note: exact-marker variants differ (the public PoC uses X-NemesIIS; other payloads use their own header),
+   so this keys on the carrier path and the injected VB structure rather than the marker.
+=====================================================================
+`nemesiis_webrequest` earliest=-20m
+| regex _raw="(?i)aspnet_webadmin|Shared.Sub.New.*HttpContext|Sub.R\(__ctrl\)|\(X\(A\)\).*,1\)"
+| table _time host _raw
+
+=====================================================================
+Optional: CIM-based version of searches 1 and 6 (covers Sysmon and 4688 in one search where both map to the
+Endpoint data model; the data model's index constraint must include your indexes)
+=====================================================================
+| tstats count min(_time) as firstTime max(_time) as lastTime from datamodel=Endpoint.Processes
+    where Processes.parent_process_name="w3wp.exe"
+      NOT Processes.process_name IN ("vbc.exe","csc.exe","cvtres.exe","conhost.exe")
+    by Processes.dest Processes.user Processes.parent_process Processes.process_name Processes.process
